@@ -1,0 +1,190 @@
+# Modular local AI coding stack
+#
+# Topology:
+#   client (Aider / Continue.dev) ──> fastapi-gateway:4000 ──┬─> vllm-qwen:8000
+#                                                            └─> vllm-deepseek:8001
+#
+# The gateway speaks the OpenAI API and routes by the `model` alias in the
+# request body, so downstream tools only ever talk to a single endpoint.
+#
+# VRAM NOTE: gpu-memory-utilization is set to 0.45 per the spec, but both
+# MoE checkpoints below are far larger than 6GB of VRAM can hold. See the
+# `profiles` block: by default only `vllm-deepseek` is started. Bring up the
+# heavier qwen backend with `--profile big-gpu` once you move to the 32GB GPU.
+
+services:
+  # ----------------------------------------------------------------------------
+  # Custom FastAPI router. Single stable endpoint for all coding tools.
+  # ----------------------------------------------------------------------------
+  fastapi-gateway:
+    build:
+      context: ./Gateway
+      dockerfile: Dockerfile
+    image: deeptech/fastapi-gateway:latest
+    container_name: fastapi-gateway
+    ports:
+      - "4000:4000"
+    environment:
+      GATEWAY_HOST: "0.0.0.0"
+      GATEWAY_PORT: "4000"
+      # alias -> upstream base URL. Edit here to add/remove backends without
+      # touching application code.
+      QWEN_BACKEND_URL: "http://vllm-qwen:8000"
+      DEEPSEEK_BACKEND_URL: "http://vllm-deepseek:8001"
+      CODER_LITE_BACKEND_URL: "http://vllm-coder-lite:8002"
+      # Per-request upstream timeout (seconds). Generation can be slow on
+      # constrained GPUs, so this is intentionally generous.
+      UPSTREAM_TIMEOUT: "600"
+      LOG_LEVEL: "info"
+    depends_on:
+      # The default-on lite backend; profiled backends are optional and the
+      # gateway tolerates them being absent (returns 404 for their aliases).
+      vllm-coder-lite:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://localhost:4000/healthz').status==200 else sys.exit(1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - ai-mesh
+
+  # ----------------------------------------------------------------------------
+  # vLLM backend #1 - Qwen MoE (3B active params), served as alias "qwen3.6".
+  # ----------------------------------------------------------------------------
+  vllm-qwen:
+    image: vllm/vllm-openai:latest
+    container_name: vllm-qwen
+    # Heavy model: only started when you opt in via the big-gpu profile.
+    profiles: ["big-gpu", "all"]
+    ports:
+      - "8000:8000"
+    volumes:
+      # Persist HF downloads on the host so models are cached across restarts.
+      - hf-cache:/root/.cache/huggingface
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HF_TOKEN:-}"
+    ipc: host  # vLLM needs a large /dev/shm for tensor parallelism workers.
+    command:
+      - "--model"
+      - "qwen/Qwen3.6-35B-A3B-AWQ"
+      - "--served-model-name"
+      - "qwen3.6"
+      - "--quantization"
+      - "awq"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-model-len"
+      - "8192"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    restart: unless-stopped
+    networks:
+      - ai-mesh
+
+  # ----------------------------------------------------------------------------
+  # vLLM backend #2 - DeepSeek-Coder-V2-Lite MoE (2.4B active), alias "deepseek-v2".
+  # ----------------------------------------------------------------------------
+  vllm-deepseek:
+    image: vllm/vllm-openai:latest
+    container_name: vllm-deepseek
+    # 16B MoE: needs a large GPU. Opt in with `--profile big-gpu`.
+    profiles: ["big-gpu", "all"]
+    ports:
+      - "8001:8001"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HF_TOKEN:-}"
+    ipc: host
+    command:
+      - "--model"
+      - "deepseek-ai/DeepSeek-Coder-V2-Lite-Base"
+      - "--served-model-name"
+      - "deepseek-v2"
+      - "--trust-remote-code"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-model-len"
+      - "8192"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8001"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    restart: unless-stopped
+    networks:
+      - ai-mesh
+
+  # ----------------------------------------------------------------------------
+  # vLLM backend #3 - 6GB-friendly coder, served as alias "coder-lite".
+  #
+  # This is the DEFAULT backend (no profile) and is the one that actually fits
+  # a 6GB GPU today: a 3B AWQ checkpoint (~2GB of weights) leaving headroom for
+  # the KV cache. Use this with Aider/Continue right now; graduate to the
+  # qwen3.6 / deepseek-v2 backends once you have a 32GB GPU (`--profile big-gpu`).
+  # ----------------------------------------------------------------------------
+  vllm-coder-lite:
+    image: vllm/vllm-openai:latest
+    container_name: vllm-coder-lite
+    ports:
+      - "8002:8002"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HF_TOKEN:-}"
+    ipc: host
+    command:
+      - "--model"
+      - "Qwen/Qwen2.5-Coder-3B-Instruct-AWQ"
+      - "--served-model-name"
+      - "coder-lite"
+      - "--quantization"
+      - "awq"
+      # On a dedicated 6GB card we want most of the VRAM for weights + KV cache,
+      # so utilization is high here (unlike the constrained 0.45 used when
+      # co-locating multiple large models on a single big GPU).
+      - "--gpu-memory-utilization"
+      - "${CODER_LITE_GPU_UTIL:-0.90}"
+      # 4096 keeps the KV cache small enough to fit alongside the weights on 6GB.
+      # Raise toward 8192 once you have more headroom.
+      - "--max-model-len"
+      - "${CODER_LITE_MAX_LEN:-4096}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8002"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    restart: unless-stopped
+    networks:
+      - ai-mesh
+
+networks:
+  ai-mesh:
+    driver: bridge
+
+volumes:
+  hf-cache:
