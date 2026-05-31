@@ -1,0 +1,19 @@
+[project]
+name = "two-brains-one-proxy"
+version = "1.0.0"
+description = "OpenAI-compatible FastAPI gateway routing to local vLLM MoE backends."
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["Gateway"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, bugbear, pyupgrade.
+select = ["E", "F", "I", "B", "UP"]

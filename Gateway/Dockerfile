@@ -23,6 +23,6 @@ USER appuser
 
 EXPOSE 4000
 
-# uvicorn reads host/port from env in main.py's __main__ guard, but we invoke
-# it directly here for a clean single-process container under an orchestrator.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "4000", "--no-access-log"]
+# Single-process container under an orchestrator; the app lives in the `app`
+# package (app/main.py). Host/port are fixed here, independent of env defaults.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "4000", "--no-access-log"]
